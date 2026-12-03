@@ -94,3 +94,56 @@ def test_compute_aas_missing_tier_is_none():
     aas = compute_aas({"words": [{"text": "a", "start": 0.0, "end": 1.0}]}, {"phones": []})
     assert aas["word_aas_ms"] is None
     assert aas["phone_aas_ms"] is None
+
+
+def test_compute_aas_corpus_level_pooling():
+    # AAS is accumulated over all boundary timestamps of the corpus, not
+    # averaged per utterance. Utterance 1 contributes one error of 0.2 s;
+    # utterance 2 contributes three errors of 0.1 s each. Pooled corpus AAS
+    # = (0.2 + 3*0.1) / 4 = 0.125 s = 125 ms, whereas a mean of the two
+    # per-utterance means would give (0.2 + 0.1) / 2 = 150 ms.
+    gold = [
+        {"words": [{"text": "a", "start": 0.0, "end": 1.0}]},
+        {"words": [
+            {"text": "a", "start": 0.0, "end": 0.5},
+            {"text": "b", "start": 0.5, "end": 1.0},
+            {"text": "c", "start": 1.0, "end": 1.5},
+        ]},
+    ]
+    pred = [
+        {"words": [{"text": "a", "start": 0.2, "end": 1.2}]},
+        {"words": [
+            {"text": "a", "start": 0.1, "end": 0.6},
+            {"text": "b", "start": 0.6, "end": 1.1},
+            {"text": "c", "start": 1.1, "end": 1.6},
+        ]},
+    ]
+    aas = compute_aas(gold, pred)
+    assert aas["word_aas_ms"] == pytest.approx(125.0)
+    assert aas["phone_aas_ms"] is None
+    # iterators (as used by PCMI/WACS) work the same as lists
+    aas_iter = compute_aas(iter(gold), (p for p in pred))
+    assert aas_iter == aas
+
+
+def test_compute_aas_corpus_self_is_zero():
+    corpus = [
+        {"words": [{"text": "a", "start": 0.0, "end": 0.5},
+                   {"text": "b", "start": 0.5, "end": 1.0}],
+         "phones": [{"text": "x", "start": 0.0, "end": 0.5},
+                    {"text": "y", "start": 0.5, "end": 1.0}]},
+        {"words": [{"text": "c", "start": 0.0, "end": 0.8}],
+         "phones": [{"text": "z", "start": 0.0, "end": 0.8}]},
+    ]
+    aas = compute_aas(corpus, [dict(u) for u in corpus])
+    assert aas == {"word_aas_ms": 0.0, "phone_aas_ms": 0.0}
+
+
+def test_compute_aas_single_dict_matches_one_utterance_corpus():
+    # backward compatibility: a single interval dict behaves exactly like a
+    # one-utterance corpus
+    gold = {"words": [{"text": "a", "start": 0.0, "end": 0.5},
+                      {"text": "b", "start": 0.5, "end": 1.0}]}
+    pred = {"words": [{"text": "a", "start": 0.1, "end": 0.6},
+                      {"text": "b", "start": 0.6, "end": 1.1}]}
+    assert compute_aas(gold, pred) == compute_aas([gold], [pred])

@@ -5,7 +5,7 @@ from difflib import SequenceMatcher
 from transformers import Wav2Vec2Model, Wav2Vec2FeatureExtractor
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Tuple, Iterator, Dict, Any, List
+from typing import Tuple, Iterator, Dict, Any, List, Union, Iterable
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import normalized_mutual_info_score
 from fastdtw import fastdtw
@@ -136,24 +136,34 @@ def normalize_intervals(intervals: Dict[str, List[Dict[str, Any]]]) -> Dict[str,
     return normalized
 
 
-def compute_aas(gold: Dict[str, List[Dict[str, Any]]], pred: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
-    """Absolute boundary deviation (AAS) between two alignments, in ms.
+def compute_aas(
+    gold: Union[Dict[str, List[Dict[str, Any]]], Iterable[Dict[str, List[Dict[str, Any]]]]],
+    pred: Union[Dict[str, List[Dict[str, Any]]], Iterable[Dict[str, List[Dict[str, Any]]]]],
+) -> Dict[str, Any]:
+    """Average Accumulated Shift (AAS) between two alignments, in ms, at corpus level.
 
     Parameters
     ----------
     gold, pred:
-        Interval dicts in the same format as the other metrics
+        Either a single interval dict (one utterance) or an iterable of
+        interval dicts (a corpus), in the same format as the other metrics
         (``{"words": [{"text", "start", "end"}, ...], "phones": [...]}``).
-        Each tier present in both is aligned with a ``SequenceMatcher`` over
-        the label sequence: equal pairs contribute ``(|dstart| + |dend|) / 2``
+        A single dict is treated as a one-utterance corpus, so the previous
+        per-utterance calling convention is fully backward compatible.
+
+        The two arguments are paired utterance by utterance (``zip``); each
+        tier present in both is aligned with a ``SequenceMatcher`` over the
+        label sequence: equal pairs contribute ``(|dstart| + |dend|) / 2``
         to the error, non-equal (insertion/deletion/substitution) gold
         intervals contribute their full duration.
 
     Returns
     -------
-    ``{"word_aas_ms": ..., "phone_aas_ms": ...}`` - the mean error in
-    milliseconds per tier (``None`` for a tier missing on either side or
-    with no errors).
+    ``{"word_aas_ms": ..., "phone_aas_ms": ...}`` - the AAS in milliseconds
+    per tier, accumulated over the whole corpus:
+    ``AAS = (1/K) * sum_k |t_k - t'_k|`` where ``t_1, ..., t_K`` are all the
+    boundary timestamps across every utterance of the corpus (``None`` for a
+    tier missing on either side or with no errors).
 
     Silence spans are treated as sequence elements of their own (label
     ``"<SIL>"``): empty-label intervals become ``"<SIL>"`` entries, and a gap
@@ -187,7 +197,7 @@ def compute_aas(gold: Dict[str, List[Dict[str, Any]]], pred: Dict[str, List[Dict
                 out.append((s, e, lab))
         return out
 
-    def align_and_score(g, p):
+    def align_errors(g, p):
         sm = SequenceMatcher(a=[x[2] for x in g], b=[x[2] for x in p])
         errs = []
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -197,17 +207,31 @@ def compute_aas(gold: Dict[str, List[Dict[str, Any]]], pred: Dict[str, List[Dict
             else:
                 for x in g[i1:i2]:
                     errs.append(x[1] - x[0])
-        if not errs:
-            return None
-        return 1000.0 * float(np.mean(errs))
+        return errs
+
+    def as_corpus(x):
+        # a single interval dict is a one-utterance corpus (backward compat);
+        # anything else is treated as an iterable of interval dicts
+        if isinstance(x, dict):
+            return [x]
+        return list(x)
+
+    gold_items = as_corpus(gold)
+    pred_items = as_corpus(pred)
 
     out: Dict[str, Any] = {}
     for tier, key in (("words", "word_aas_ms"), ("phones", "phone_aas_ms")):
-        g = norm_tier(gold, tier)
-        p = norm_tier(pred, tier)
-        if g and p:
-            aas = align_and_score(g, p)
-            out[key] = round(aas, 3) if aas is not None else None
+        total_err = 0.0
+        total_count = 0
+        for g_item, p_item in zip(gold_items, pred_items):
+            g = norm_tier(g_item, tier)
+            p = norm_tier(p_item, tier)
+            if g and p:
+                errs = align_errors(g, p)
+                total_err += sum(errs)
+                total_count += len(errs)
+        if total_count:
+            out[key] = round(1000.0 * total_err / total_count, 3)
         else:
             out[key] = None
     return out
